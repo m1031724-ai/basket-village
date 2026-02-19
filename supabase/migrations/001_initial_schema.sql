@@ -6,8 +6,10 @@
 create extension if not exists "uuid-ossp";
 
 -- ============================================
--- 1. Profiles
+-- STEP 1: テーブルを全て作成
 -- ============================================
+
+-- 1. Profiles
 create table public.profiles (
   id uuid references auth.users on delete cascade primary key,
   username text unique not null,
@@ -22,38 +24,7 @@ create table public.profiles (
   updated_at timestamptz default now() not null
 );
 
-alter table public.profiles enable row level security;
-
-create policy "プロフィールは誰でも閲覧可能"
-  on public.profiles for select using (true);
-
-create policy "自分のプロフィールのみ更新可能"
-  on public.profiles for update using (auth.uid() = id);
-
-create policy "自分のプロフィールのみ作成可能"
-  on public.profiles for insert with check (auth.uid() = id);
-
--- 新規ユーザー登録時にプロフィールを自動作成
-create or replace function public.handle_new_user()
-returns trigger as $$
-begin
-  insert into public.profiles (id, username, display_name)
-  values (
-    new.id,
-    coalesce(new.raw_user_meta_data->>'username', 'user_' || left(new.id::text, 8)),
-    coalesce(new.raw_user_meta_data->>'display_name', 'New Player')
-  );
-  return new;
-end;
-$$ language plpgsql security definer;
-
-create trigger on_auth_user_created
-  after insert on auth.users
-  for each row execute procedure public.handle_new_user();
-
--- ============================================
 -- 2. Posts
--- ============================================
 create table public.posts (
   id uuid default uuid_generate_v4() primary key,
   author_id uuid references public.profiles(id) on delete cascade not null,
@@ -65,8 +36,92 @@ create table public.posts (
   updated_at timestamptz default now() not null
 );
 
-alter table public.posts enable row level security;
+-- 3. Follows
+create table public.follows (
+  follower_id uuid references public.profiles(id) on delete cascade not null,
+  following_id uuid references public.profiles(id) on delete cascade not null,
+  created_at timestamptz default now() not null,
+  primary key (follower_id, following_id),
+  check (follower_id != following_id)
+);
 
+-- 4. Likes
+create table public.likes (
+  user_id uuid references public.profiles(id) on delete cascade not null,
+  post_id uuid references public.posts(id) on delete cascade not null,
+  created_at timestamptz default now() not null,
+  primary key (user_id, post_id)
+);
+
+-- 5. Purchases
+create table public.purchases (
+  id uuid default uuid_generate_v4() primary key,
+  buyer_id uuid references public.profiles(id) on delete cascade not null,
+  post_id uuid references public.posts(id) on delete cascade not null,
+  stripe_payment_id text not null,
+  amount integer not null,
+  created_at timestamptz default now() not null,
+  unique (buyer_id, post_id)
+);
+
+-- 6. Conversations
+create table public.conversations (
+  id uuid default uuid_generate_v4() primary key,
+  created_at timestamptz default now() not null
+);
+
+-- 7. Conversation Participants
+create table public.conversation_participants (
+  conversation_id uuid references public.conversations(id) on delete cascade not null,
+  user_id uuid references public.profiles(id) on delete cascade not null,
+  primary key (conversation_id, user_id)
+);
+
+-- 8. Messages
+create table public.messages (
+  id uuid default uuid_generate_v4() primary key,
+  conversation_id uuid references public.conversations(id) on delete cascade not null,
+  sender_id uuid references public.profiles(id) on delete cascade not null,
+  content text not null,
+  created_at timestamptz default now() not null
+);
+
+-- ============================================
+-- STEP 2: インデックス
+-- ============================================
+
+create index idx_posts_author_id on public.posts(author_id);
+create index idx_posts_created_at on public.posts(created_at desc);
+create index idx_messages_conversation_id on public.messages(conversation_id, created_at);
+
+-- ============================================
+-- STEP 3: RLS（Row Level Security）を有効化
+-- ============================================
+
+alter table public.profiles enable row level security;
+alter table public.posts enable row level security;
+alter table public.follows enable row level security;
+alter table public.likes enable row level security;
+alter table public.purchases enable row level security;
+alter table public.conversations enable row level security;
+alter table public.conversation_participants enable row level security;
+alter table public.messages enable row level security;
+
+-- ============================================
+-- STEP 4: ポリシーを設定
+-- ============================================
+
+-- Profiles
+create policy "プロフィールは誰でも閲覧可能"
+  on public.profiles for select using (true);
+
+create policy "自分のプロフィールのみ更新可能"
+  on public.profiles for update using (auth.uid() = id);
+
+create policy "自分のプロフィールのみ作成可能"
+  on public.profiles for insert with check (auth.uid() = id);
+
+-- Posts
 create policy "無料投稿は誰でも閲覧可能"
   on public.posts for select using (
     is_paid = false
@@ -87,22 +142,7 @@ create policy "自分の投稿のみ更新可能"
 create policy "自分の投稿のみ削除可能"
   on public.posts for delete using (auth.uid() = author_id);
 
-create index idx_posts_author_id on public.posts(author_id);
-create index idx_posts_created_at on public.posts(created_at desc);
-
--- ============================================
--- 3. Follows
--- ============================================
-create table public.follows (
-  follower_id uuid references public.profiles(id) on delete cascade not null,
-  following_id uuid references public.profiles(id) on delete cascade not null,
-  created_at timestamptz default now() not null,
-  primary key (follower_id, following_id),
-  check (follower_id != following_id)
-);
-
-alter table public.follows enable row level security;
-
+-- Follows
 create policy "フォロー関係は誰でも閲覧可能"
   on public.follows for select using (true);
 
@@ -112,18 +152,7 @@ create policy "自分のフォローのみ作成可能"
 create policy "自分のフォローのみ削除可能"
   on public.follows for delete using (auth.uid() = follower_id);
 
--- ============================================
--- 4. Likes
--- ============================================
-create table public.likes (
-  user_id uuid references public.profiles(id) on delete cascade not null,
-  post_id uuid references public.posts(id) on delete cascade not null,
-  created_at timestamptz default now() not null,
-  primary key (user_id, post_id)
-);
-
-alter table public.likes enable row level security;
-
+-- Likes
 create policy "いいねは誰でも閲覧可能"
   on public.likes for select using (true);
 
@@ -133,21 +162,7 @@ create policy "自分のいいねのみ作成可能"
 create policy "自分のいいねのみ削除可能"
   on public.likes for delete using (auth.uid() = user_id);
 
--- ============================================
--- 5. Purchases (有料コンテンツ購入)
--- ============================================
-create table public.purchases (
-  id uuid default uuid_generate_v4() primary key,
-  buyer_id uuid references public.profiles(id) on delete cascade not null,
-  post_id uuid references public.posts(id) on delete cascade not null,
-  stripe_payment_id text not null,
-  amount integer not null,
-  created_at timestamptz default now() not null,
-  unique (buyer_id, post_id)
-);
-
-alter table public.purchases enable row level security;
-
+-- Purchases
 create policy "自分の購入履歴のみ閲覧可能"
   on public.purchases for select using (
     auth.uid() = buyer_id
@@ -158,27 +173,10 @@ create policy "自分の購入履歴のみ閲覧可能"
     )
   );
 
-create policy "購入レコードはサービスロールのみ作成可能"
+create policy "購入レコードは本人のみ作成可能"
   on public.purchases for insert with check (auth.uid() = buyer_id);
 
--- ============================================
--- 6. Conversations (DM)
--- ============================================
-create table public.conversations (
-  id uuid default uuid_generate_v4() primary key,
-  created_at timestamptz default now() not null
-);
-
-alter table public.conversations enable row level security;
-
-create table public.conversation_participants (
-  conversation_id uuid references public.conversations(id) on delete cascade not null,
-  user_id uuid references public.profiles(id) on delete cascade not null,
-  primary key (conversation_id, user_id)
-);
-
-alter table public.conversation_participants enable row level security;
-
+-- Conversations
 create policy "参加しているDMのみ閲覧可能"
   on public.conversations for select using (
     exists (
@@ -191,6 +189,7 @@ create policy "参加しているDMのみ閲覧可能"
 create policy "DMは認証ユーザーが作成可能"
   on public.conversations for insert with check (auth.uid() is not null);
 
+-- Conversation Participants
 create policy "参加しているDMのみ閲覧可能_participants"
   on public.conversation_participants for select using (
     exists (
@@ -203,19 +202,7 @@ create policy "参加しているDMのみ閲覧可能_participants"
 create policy "DM参加者は認証ユーザーが追加可能"
   on public.conversation_participants for insert with check (auth.uid() is not null);
 
--- ============================================
--- 7. Messages
--- ============================================
-create table public.messages (
-  id uuid default uuid_generate_v4() primary key,
-  conversation_id uuid references public.conversations(id) on delete cascade not null,
-  sender_id uuid references public.profiles(id) on delete cascade not null,
-  content text not null,
-  created_at timestamptz default now() not null
-);
-
-alter table public.messages enable row level security;
-
+-- Messages
 create policy "参加しているDMのメッセージのみ閲覧可能"
   on public.messages for select using (
     exists (
@@ -235,17 +222,29 @@ create policy "参加しているDMにのみメッセージ送信可能"
     )
   );
 
-create index idx_messages_conversation_id on public.messages(conversation_id, created_at);
+-- ============================================
+-- STEP 5: トリガーと関数
+-- ============================================
 
--- ============================================
--- Realtime を有効化
--- ============================================
-alter publication supabase_realtime add table public.messages;
-alter publication supabase_realtime add table public.posts;
+-- 新規ユーザー登録時にプロフィールを自動作成
+create or replace function public.handle_new_user()
+returns trigger as $$
+begin
+  insert into public.profiles (id, username, display_name)
+  values (
+    new.id,
+    coalesce(new.raw_user_meta_data->>'username', 'user_' || left(new.id::text, 8)),
+    coalesce(new.raw_user_meta_data->>'display_name', 'New Player')
+  );
+  return new;
+end;
+$$ language plpgsql security definer;
 
--- ============================================
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute procedure public.handle_new_user();
+
 -- updated_at を自動更新するトリガー
--- ============================================
 create or replace function public.update_updated_at()
 returns trigger as $$
 begin
@@ -261,3 +260,10 @@ create trigger update_profiles_updated_at
 create trigger update_posts_updated_at
   before update on public.posts
   for each row execute procedure public.update_updated_at();
+
+-- ============================================
+-- STEP 6: Realtime を有効化
+-- ============================================
+
+alter publication supabase_realtime add table public.messages;
+alter publication supabase_realtime add table public.posts;
